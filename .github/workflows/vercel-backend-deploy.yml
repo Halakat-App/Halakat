@@ -1,0 +1,46 @@
+name: Deploy backend to Vercel
+
+on:
+  push:
+    branches:
+      - main
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: vercel-backend-production
+  cancel-in-progress: true
+
+jobs:
+  deploy:
+    name: Deploy backend production
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v7
+
+      - name: Set up Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+
+      - name: Install dependencies
+        run: npm ci
+
+      - name: Verify backend
+        run: |
+          node --check server/app.js
+          npm run test:backend
+          npm run typecheck
+
+      - name: Deploy to Vercel
+        run: |
+          npx vercel pull --yes --environment=production
+          npx vercel deploy --prod --yes
+        env:
+          VERCEL_TOKEN: ${{ secrets.VERCEL_TOKEN }}
+          VERCEL_ORG_ID: team_AjcYuJgPWXrZLagzpuuYYEyA
+          VERCEL_PROJECT_ID: prj_JZ1sAeKjCvpoe8EwUjL1lNpCYHke

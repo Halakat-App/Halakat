@@ -12,7 +12,10 @@ const app = express();
 const isVercel = process.env.VERCEL === '1' || Boolean(process.env.VERCEL_ENV);
 const localMongoUri = 'mongodb://localhost:27017/Halakat';
 const MONGODB_URI = process.env.MONGODB_URI?.trim() || localMongoUri;
-const JWT_SECRET = process.env.JWT_SECRET?.trim() || 'halakat-dev-secret';
+const JWT_SECRET = process.env.JWT_SECRET?.trim() || (isVercel ? undefined : 'halakat-dev-secret');
+if (!JWT_SECRET) {
+  throw new Error('JWT_SECRET must be configured in every deployed environment.');
+}
 const RESEND_API_KEY = process.env.RESEND_API_KEY?.trim();
 const AUTH_EMAIL_FROM = process.env.PASSWORD_RESET_FROM_EMAIL?.trim();
 const GMAIL_USER = process.env.GMAIL_USER?.trim();
@@ -20,8 +23,34 @@ const GMAIL_APP_PASSWORD = process.env.GMAIL_APP_PASSWORD?.trim();
 const GEMINI_API_KEY = process.env.GEMINI_API_KEY?.trim();
 const GEMINI_MODEL = process.env.GEMINI_MODEL?.trim() || 'gemini-3.5-flash-lite';
 
-app.use(cors());
-app.use(express.json({ limit: '15mb' }));
+const allowedOrigins = (process.env.CORS_ALLOWED_ORIGINS || 'http://localhost:8081,http://localhost:19006')
+  .split(',')
+  .map(origin => origin.trim())
+  .filter(Boolean);
+
+app.use((req, res, next) => {
+  res.setHeader('X-Content-Type-Options', 'nosniff');
+  res.setHeader('X-Frame-Options', 'DENY');
+  res.setHeader('Referrer-Policy', 'no-referrer');
+  res.setHeader('Permissions-Policy', 'camera=(), microphone=(), geolocation=()');
+  next();
+});
+
+app.use(cors({
+  origin(origin, callback) {
+    // React Native clients do not send Origin; browser origins must be explicitly allowed.
+    if (!origin || allowedOrigins.includes(origin)) return callback(null, true);
+    return callback(new Error('Origin is not allowed by CORS'));
+  },
+  methods: ['GET', 'POST', 'PATCH', 'PUT', 'DELETE', 'OPTIONS'],
+  allowedHeaders: ['Content-Type', 'Authorization'],
+  credentials: false,
+  maxAge: 600,
+}));
+app.use((req, res, next) => {
+  if (req.path === '/ai/transcribe') return next();
+  return express.json({ limit: '2mb' })(req, res, next);
+});
 
 function formatLocalIsoDate(date) {
   const year = date.getFullYear();
@@ -196,8 +225,17 @@ function formatCircle(circle, userId) {
 }
 
 async function ensureDefaultCircles() {
-  if (await Circle.countDocuments()) return;
-  await Circle.insertMany(DEFAULT_CIRCLES);
+  // Demo circles were used during the initial UI build. Real discovery now
+  // comes from Google Places and user-created circles, so never seed demos in
+  // a production database.
+  return;
+}
+
+const LEGACY_DEMO_CIRCLE_NAMES = new Set(DEFAULT_CIRCLES.map(circle => circle.name));
+const LEGACY_DEMO_CREATORS = new Set(DEFAULT_CIRCLES.map(circle => circle.creatorName));
+
+function isLegacyDemoCircle(circle) {
+  return LEGACY_DEMO_CIRCLE_NAMES.has(circle.name) && LEGACY_DEMO_CREATORS.has(circle.creatorName);
 }
 
 // Each login creates a distinct server-side session. Revocation is checked on
@@ -206,6 +244,7 @@ const authSessionSchema = new mongoose.Schema(
   {
     sessionId: { type: String, required: true, unique: true, index: true },
     userId: { type: mongoose.Schema.Types.ObjectId, ref: 'User', required: true, index: true },
+    refreshTokenHash: { type: String, required: false, index: true },
     expiresAt: { type: Date, required: true },
     revokedAt: { type: Date, default: null },
   },
@@ -252,7 +291,7 @@ function authRateLimit(maxRequests, windowMs = 15 * 60 * 1000) {
             },
           },
         ],
-        { upsert: true, new: true }
+        { upsert: true, new: true, updatePipeline: true }
       );
 
       if (bucket.count > maxRequests) {
@@ -306,12 +345,13 @@ const SignupVerification =
 
 async function createAuthSession(userId) {
   const sessionId = crypto.randomUUID();
-  const expiresAt = new Date(Date.now() + 7 * 24 * 60 * 60 * 1000);
+  const refreshToken = crypto.randomBytes(48).toString('base64url');
+  const expiresAt = new Date(Date.now() + 90 * 24 * 60 * 60 * 1000);
 
-  await AuthSession.create({ sessionId, userId, expiresAt });
-  const token = jwt.sign({ userId, sid: sessionId }, JWT_SECRET, { expiresIn: '7d' });
+  await AuthSession.create({ sessionId, userId, refreshTokenHash: hashOtp(refreshToken), expiresAt });
+  const token = jwt.sign({ userId, sid: sessionId }, JWT_SECRET, { expiresIn: '30d' });
 
-  return { token, sessionId };
+  return { token, refreshToken, sessionId };
 }
 
 function hashOtp(token) {
@@ -516,13 +556,6 @@ app.post('/auth/signup/request-otp', authRateLimit(3), async (req, res) => {
 
     const response = { message: 'Verification code sent. Check your email to finish creating your account.' };
 
-    if (process.env.NODE_ENV !== 'production') {
-      console.log(`Signup OTP for ${normalizedEmail}: ${otp}`);
-      if (!emailSent) {
-        response.otp = otp;
-      }
-    }
-
     return res.json(response);
   } catch (error) {
     console.error('Signup OTP request failed:', error);
@@ -569,8 +602,8 @@ app.post('/auth/signup', authRateLimit(5), async (req, res) => {
     });
     await SignupVerification.deleteOne({ email: normalizedEmail });
 
-    const { token } = await createAuthSession(user._id.toString());
-    return res.status(201).json({ token, user: formatUser(user) });
+    const session = await createAuthSession(user._id.toString());
+    return res.status(201).json({ ...session, user: formatUser(user) });
   } catch (error) {
     console.error('Signup failed:', error);
     return res.status(500).json({ message: 'Unable to create account right now.' });
@@ -596,8 +629,8 @@ app.post('/auth/login', authRateLimit(5), async (req, res) => {
       return res.status(401).json({ message: 'Incorrect email or password.' });
     }
 
-    const { token } = await createAuthSession(user._id.toString());
-    return res.json({ token, user: formatUser(user) });
+    const session = await createAuthSession(user._id.toString());
+    return res.json({ ...session, user: formatUser(user) });
   } catch (error) {
     console.error('Login failed:', error);
     return res.status(500).json({ message: 'Unable to log in right now.' });
@@ -637,13 +670,6 @@ app.post('/auth/forgot-password', authRateLimit(3), async (req, res) => {
       }),
       text: `Your Halakat password reset code is ${resetToken}. This code expires in 15 minutes.`,
     });
-
-    if (process.env.NODE_ENV !== 'production') {
-      console.log(`Password reset code for ${normalizedEmail}: ${resetToken}`);
-      if (!emailSent) {
-        response.resetToken = resetToken;
-      }
-    }
 
     return res.json(response);
   } catch (error) {
@@ -711,6 +737,36 @@ app.post('/auth/logout', authMiddleware, async (req, res) => {
 
 app.get('/auth/profile', authMiddleware, async (req, res) => {
   return res.json({ user: formatUser(req.user) });
+});
+
+app.post('/auth/refresh', async (req, res) => {
+  try {
+    const { refreshToken, token: legacyToken } = req.body ?? {};
+    let session;
+
+    if (typeof refreshToken === 'string' && refreshToken.length >= 32) {
+      session = await AuthSession.findOne({ refreshTokenHash: hashOtp(refreshToken), revokedAt: null, expiresAt: { $gt: new Date() } });
+    } else if (typeof legacyToken === 'string') {
+      const decoded = jwt.verify(legacyToken, JWT_SECRET);
+      if (typeof decoded.sid === 'string' && typeof decoded.userId === 'string') {
+        session = await AuthSession.findOne({ sessionId: decoded.sid, userId: decoded.userId, revokedAt: null, expiresAt: { $gt: new Date() } });
+      }
+    }
+
+    if (!session) return res.status(401).json({ message: 'Refresh token has expired. Please sign in again.' });
+    const user = await User.findById(session.userId);
+    if (!user) return res.status(401).json({ message: 'Session is no longer valid. Please sign in again.' });
+
+    const nextSession = await createAuthSession(user._id.toString());
+    await AuthSession.updateOne({ _id: session._id, revokedAt: null }, { $set: { revokedAt: new Date() } });
+    return res.json({ ...nextSession, user: formatUser(user) });
+  } catch (error) {
+    if (error?.name === 'JsonWebTokenError' || error?.name === 'TokenExpiredError') {
+      return res.status(401).json({ message: 'Refresh token has expired. Please sign in again.' });
+    }
+    console.error('Session refresh failed:', error);
+    return res.status(500).json({ message: 'Unable to refresh your session right now.' });
+  }
 });
 
 app.patch('/auth/profile', authMiddleware, async (req, res) => {
@@ -824,8 +880,81 @@ function circleDistanceKm(latitude1, longitude1, latitude2, longitude2) {
 
 async function getAllCircles() {
   await ensureDefaultCircles();
-  return Circle.find().sort({ createdAt: -1 }).lean();
+  const circles = await Circle.find().sort({ createdAt: -1 }).lean();
+  return circles.filter(circle => !isLegacyDemoCircle(circle));
 }
+
+async function searchOpenStreetMap(queryText, latitude, longitude, latitudeDelta, longitudeDelta) {
+  const query = new URLSearchParams({
+    format: 'jsonv2',
+    q: queryText,
+    viewbox: `${longitude - longitudeDelta},${latitude + latitudeDelta},${longitude + longitudeDelta},${latitude - latitudeDelta}`,
+    bounded: '1',
+    limit: '30',
+    addressdetails: '1',
+    'accept-language': 'en',
+  });
+  const response = await fetch(`https://nominatim.openstreetmap.org/search?${query.toString()}`, {
+    headers: { Accept: 'application/json', 'User-Agent': 'Halakat/1.0 (nearby community discovery)' },
+  });
+  if (!response.ok) return [];
+  const payload = await response.json().catch(() => null);
+  return Array.isArray(payload) ? payload : [];
+}
+
+app.get('/places/nearby', authMiddleware, async (req, res) => {
+  try {
+    const latitude = Number(req.query.latitude);
+    const longitude = Number(req.query.longitude);
+    const radiusKm = Math.min(50, Math.max(1, Number(req.query.radiusKm) || 15));
+    const searchText = typeof req.query.q === 'string' ? req.query.q.trim().slice(0, 80) : '';
+    if (!Number.isFinite(latitude) || !Number.isFinite(longitude) || latitude < -90 || latitude > 90 || longitude < -180 || longitude > 180) {
+      return res.status(400).json({ message: 'A valid latitude and longitude are required.' });
+    }
+
+    const latitudeDelta = radiusKm / 111;
+    const longitudeDelta = radiusKm / (111 * Math.max(0.2, Math.cos((latitude * Math.PI) / 180)));
+    const payload = await searchOpenStreetMap(searchText ? `${searchText} mosque` : 'mosque', latitude, longitude, latitudeDelta, longitudeDelta);
+    // Some cities tag places as masjid or Islamic centre rather than mosque. Use
+    // a small sequential fallback only when the primary search is sparse.
+    if (!searchText && payload.length < 5) {
+      await new Promise(resolve => setTimeout(resolve, 1100));
+      payload.push(...await searchOpenStreetMap('masjid', latitude, longitude, latitudeDelta, longitudeDelta));
+      if (payload.length < 5) {
+        await new Promise(resolve => setTimeout(resolve, 1100));
+        payload.push(...await searchOpenStreetMap('Islamic center', latitude, longitude, latitudeDelta, longitudeDelta));
+      }
+    }
+    const seen = new Set();
+    const places = (Array.isArray(payload) ? payload : []).map(place => {
+      const latitudeValue = Number(place.lat);
+      const longitudeValue = Number(place.lon);
+      const id = `osm-${place.osm_type}-${place.osm_id}`;
+      const distanceKm = circleDistanceKm(latitude, longitude, latitudeValue, longitudeValue);
+      if (seen.has(id) || !Number.isFinite(latitudeValue) || !Number.isFinite(longitudeValue)) return null;
+      if (distanceKm > radiusKm) return null;
+      seen.add(id);
+      return {
+        id,
+        name: place.name || 'Mosque or Islamic center',
+        address: place.display_name || 'Address listed on OpenStreetMap',
+        latitude: latitudeValue,
+        longitude: longitudeValue,
+        mapsUrl: `https://www.openstreetmap.org/${place.osm_type}/${place.osm_id}`,
+        type: place.type || 'place_of_worship',
+        rating: null,
+        ratingCount: 0,
+        source: 'OpenStreetMap',
+        distanceKm: Number(distanceKm.toFixed(1)),
+      };
+    }).filter(Boolean).sort((first, second) => circleDistanceKm(latitude, longitude, first.latitude, first.longitude) - circleDistanceKm(latitude, longitude, second.latitude, second.longitude));
+
+    return res.json({ places, source: 'OpenStreetMap', radiusKm });
+  } catch (error) {
+    console.error('Nearby place discovery failed:', error);
+    return res.status(502).json({ message: 'Nearby place discovery is temporarily unavailable.' });
+  }
+});
 
 app.get('/circles', authMiddleware, async (req, res) => {
   try {
@@ -1001,7 +1130,7 @@ app.get('/ai/status', (_req, res) => {
   return res.json({ configured: Boolean(GEMINI_API_KEY), model: GEMINI_MODEL, provider: 'Gemini' });
 });
 
-app.post('/ai/chat', async (req, res) => {
+app.post('/ai/chat', authRateLimit(20), async (req, res) => {
   try {
     const messages = Array.isArray(req.body?.messages) ? req.body.messages : [];
     const contents = messages
@@ -1023,7 +1152,7 @@ app.post('/ai/chat', async (req, res) => {
   }
 });
 
-app.post('/ai/transcribe', async (req, res) => {
+app.post('/ai/transcribe', authRateLimit(10), express.json({ limit: '15mb' }), async (req, res) => {
   try {
     const audioBase64 = typeof req.body?.audioBase64 === 'string' ? req.body.audioBase64 : '';
     const mimeType = typeof req.body?.mimeType === 'string' ? req.body.mimeType : 'audio/mp4';

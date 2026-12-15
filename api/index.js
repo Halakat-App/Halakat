@@ -5,10 +5,10 @@ module.exports = async function handler(req, res) {
     await connectToDatabase();
     return app(req, res);
   } catch (error) {
+    // Keep internal connection/configuration details in server logs only.
     console.error('Vercel request failed:', error);
-    const reason = error instanceof Error ? error.message : 'Unknown error';
-    return res.status(500).json({
-      message: `Backend is unavailable right now. ${reason}`,
+    return res.status(503).json({
+      message: 'Backend is temporarily unavailable. Please try again later.',
     });
   }
 };
