@@ -12,7 +12,10 @@ const app = express();
 const isVercel = process.env.VERCEL === '1' || Boolean(process.env.VERCEL_ENV);
 const localMongoUri = 'mongodb://localhost:27017/Halakat';
 const MONGODB_URI = process.env.MONGODB_URI?.trim() || localMongoUri;
-const JWT_SECRET = process.env.JWT_SECRET?.trim() || 'halakat-dev-secret';
+const JWT_SECRET = process.env.JWT_SECRET?.trim() || (isVercel ? undefined : 'halakat-dev-secret');
+if (!JWT_SECRET) {
+  throw new Error('JWT_SECRET must be configured in every deployed environment.');
+}
 const RESEND_API_KEY = process.env.RESEND_API_KEY?.trim();
 const AUTH_EMAIL_FROM = process.env.PASSWORD_RESET_FROM_EMAIL?.trim();
 const GMAIL_USER = process.env.GMAIL_USER?.trim();
@@ -20,8 +23,34 @@ const GMAIL_APP_PASSWORD = process.env.GMAIL_APP_PASSWORD?.trim();
 const GEMINI_API_KEY = process.env.GEMINI_API_KEY?.trim();
 const GEMINI_MODEL = process.env.GEMINI_MODEL?.trim() || 'gemini-3.5-flash-lite';
 
-app.use(cors());
-app.use(express.json({ limit: '15mb' }));
+const allowedOrigins = (process.env.CORS_ALLOWED_ORIGINS || 'http://localhost:8081,http://localhost:19006')
+  .split(',')
+  .map(origin => origin.trim())
+  .filter(Boolean);
+
+app.use((req, res, next) => {
+  res.setHeader('X-Content-Type-Options', 'nosniff');
+  res.setHeader('X-Frame-Options', 'DENY');
+  res.setHeader('Referrer-Policy', 'no-referrer');
+  res.setHeader('Permissions-Policy', 'camera=(), microphone=(), geolocation=()');
+  next();
+});
+
+app.use(cors({
+  origin(origin, callback) {
+    // React Native clients do not send Origin; browser origins must be explicitly allowed.
+    if (!origin || allowedOrigins.includes(origin)) return callback(null, true);
+    return callback(new Error('Origin is not allowed by CORS'));
+  },
+  methods: ['GET', 'POST', 'PATCH', 'PUT', 'DELETE', 'OPTIONS'],
+  allowedHeaders: ['Content-Type', 'Authorization'],
+  credentials: false,
+  maxAge: 600,
+}));
+app.use((req, res, next) => {
+  if (req.path === '/ai/transcribe') return next();
+  return express.json({ limit: '2mb' })(req, res, next);
+});
 
 function formatLocalIsoDate(date) {
   const year = date.getFullYear();
@@ -527,13 +556,6 @@ app.post('/auth/signup/request-otp', authRateLimit(3), async (req, res) => {
 
     const response = { message: 'Verification code sent. Check your email to finish creating your account.' };
 
-    if (process.env.NODE_ENV !== 'production') {
-      console.log(`Signup OTP for ${normalizedEmail}: ${otp}`);
-      if (!emailSent) {
-        response.otp = otp;
-      }
-    }
-
     return res.json(response);
   } catch (error) {
     console.error('Signup OTP request failed:', error);
@@ -648,13 +670,6 @@ app.post('/auth/forgot-password', authRateLimit(3), async (req, res) => {
       }),
       text: `Your Halakat password reset code is ${resetToken}. This code expires in 15 minutes.`,
     });
-
-    if (process.env.NODE_ENV !== 'production') {
-      console.log(`Password reset code for ${normalizedEmail}: ${resetToken}`);
-      if (!emailSent) {
-        response.resetToken = resetToken;
-      }
-    }
 
     return res.json(response);
   } catch (error) {
@@ -1115,7 +1130,7 @@ app.get('/ai/status', (_req, res) => {
   return res.json({ configured: Boolean(GEMINI_API_KEY), model: GEMINI_MODEL, provider: 'Gemini' });
 });
 
-app.post('/ai/chat', async (req, res) => {
+app.post('/ai/chat', authRateLimit(20), async (req, res) => {
   try {
     const messages = Array.isArray(req.body?.messages) ? req.body.messages : [];
     const contents = messages
@@ -1137,7 +1152,7 @@ app.post('/ai/chat', async (req, res) => {
   }
 });
 
-app.post('/ai/transcribe', async (req, res) => {
+app.post('/ai/transcribe', authRateLimit(10), express.json({ limit: '15mb' }), async (req, res) => {
   try {
     const audioBase64 = typeof req.body?.audioBase64 === 'string' ? req.body.audioBase64 : '';
     const mimeType = typeof req.body?.mimeType === 'string' ? req.body.mimeType : 'audio/mp4';
