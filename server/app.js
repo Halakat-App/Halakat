@@ -47,7 +47,10 @@ app.use(cors({
   credentials: false,
   maxAge: 600,
 }));
-app.use(express.json({ limit: '2mb' }));
+app.use((req, res, next) => {
+  if (req.path === '/ai/transcribe') return next();
+  return express.json({ limit: '2mb' })(req, res, next);
+});
 
 function formatLocalIsoDate(date) {
   const year = date.getFullYear();
